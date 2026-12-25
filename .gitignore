@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.log
+*.tsv
+*.tsv.gz
+*.bz2
+*.uniref
+*.part
+.DS_Store
+Thumbs.db
+.tmp_rxns/
