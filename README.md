@@ -145,28 +145,105 @@ humann_join_tables \
 
 ### 2. From-Scratch 2-Stage Pipeline for New Cohorts (`run_humann4a_vOct24.sh`)
 
-Edit the `# CHANGEME` paths in the `CONFIG` block of `run_humann4a_vOct24.sh` (`WD`, `INPUT_MODE`, `LAYOUT`, `MPA_PROFILE_PATTERN`, `NUCLEOTIDE_DB`, `PROTEIN_DB`, `PATH_DB`), then run:
+No file editing is needed: every setting is a CLI flag with an environment variable fallback (**CLI flag > environment variable > default**). Flags may come in any order, as `--flag value` or `--flag=value`. Run `./run_humann4a_vOct24.sh --help` for the full list.
+
+`samples.txt` holds one sample ID per line (blank lines and `#` comments are ignored).
 
 ```bash
+conda activate humann_v4.0.0a1
 chmod +x run_humann4a_vOct24.sh
 
-# Single sample test
-./run_humann4a_vOct24.sh --one SAMPLE_ID
+# Settings shared by the examples below. Exported variables work in place of the flags.
+export NUCLEOTIDE_DB="/path/to/humann_v4_alpha/chocophlan_EC_FILTERED.v4_alpha_bt"      # --nucleotide-db
+export PROTEIN_DB="/path/to/humann_v4_alpha/uniref90_annotated_v4_alpha_ec_filtered"    # --protein-db
+export PATH_DB="/path/to/humann_v4_alpha/full_mapping_v4_alpha"                         # --full-db
 
-# Sequential batch
-./run_humann4a_vOct24.sh samples.txt
-
-# Multi-worker pool (e.g., Slurm / HPC workers sharing one sample list)
-THREADS=1 LOCAL_TMP_ROOT=/tmp/humann4_stage2 \
-  ./run_humann4a_vOct24.sh --worker samples.txt --budget 1440
-
-# Check remaining samples / collect summary.tsv
-./run_humann4a_vOct24.sh --pending samples.txt
-./run_humann4a_vOct24.sh --collect
+OUT_DIR="/path/to/humann4a_output"
+CLEAN_DIR="/path/to/cleanifier"
+MPA_PROFILE="/path/to/metaphlan/{S}.profiled.tsv"     # {S} = sample ID; made with -t rel_ab_w_read_stats
 ```
 
+#### Single-sample test
+```bash
+./run_humann4a_vOct24.sh --one SAMPLE_ID \
+  --out-dir "${OUT_DIR}" \
+  --input-mode cleanifier --layout se --input-dir "${CLEAN_DIR}" \
+  --mpa-profile "${MPA_PROFILE}"
+```
+
+#### Native parallel batch (24 workers × 1 thread, no Slurm needed)
+```bash
+nohup ./run_humann4a_vOct24.sh samples.txt \
+  --out-dir "${OUT_DIR}" \
+  --input-mode cleanifier --layout se --input-dir "${CLEAN_DIR}" \
+  --mpa-profile "${MPA_PROFILE}" \
+  --workers 24 --threads 1 --memory-use minimum \
+  > humann4a_run.log 2>&1 &
+```
+
+- Leave out `--workers` to process the samples one after another.
+- Each worker logs to `<out-dir>/logs/workers/worker_wNN.log`, and each sample to `<out-dir>/logs/<sample>.humann.log`.
+- **Resume**: repeat the same command. Completed samples are skipped, samples with `*_2_genefamilies.tsv` resume at Stage 2, and interrupted ones start again.
+- **Stop**: `Ctrl-C`, or `kill <PID>` of the parent process. It stops every worker along with its `humann` processes and removes their temporary files.
+- Exit status is `0` only if every sample in the list is done or skipped.
+- Each active worker needs room in `--tmp-dir` (default `<out-dir>/.merge_tmp`) for one uncompressed FASTQ.
+
+> **One pool per output directory**: `--workers N` clears the listed samples' claims when it starts. Do not start it while another pool or `--worker` job is using the same `--out-dir`.
+
+#### Input paths
+
+| `--input-mode` | `--layout` | Files expected in `--input-dir` |
+|---|---|---|
+| `cleanifier` (default) | `se` (default) | `{S}.clean_keep.fq.gz` |
+| `cleanifier` | `pe` | `{S}.clean_1_keep.fq.gz`, `{S}.clean_2_keep.fq.gz` |
+| `kneaddata` | `se` | `{S}/{S}_kneaddata.fastq` |
+| `kneaddata` | `pe` | `{S}/{S}_1_kneaddata_paired_1.fastq`, `{S}/{S}_1_kneaddata_paired_2.fastq` |
+
+For any other naming scheme, pass path patterns containing `{S}` (plain or `.gz` FASTQ). They replace `--input-mode` and `--input-dir`:
+
+```bash
+./run_humann4a_vOct24.sh samples.txt \
+  --out-dir "${OUT_DIR}" \
+  --layout pe \
+  --r1-pattern "/path/to/fastq/{S}_R1.fastq.gz" \
+  --r2-pattern "/path/to/fastq/{S}_R2.fastq.gz" \
+  --mpa-profile "${MPA_PROFILE}" \
+  --workers 24
+```
+
+For single-end reads, use `--layout se` with `--r1-pattern` only.
+
+If all data sits under one base directory, `--wd DIR` supplies the defaults: `DIR/cleanifier` or `DIR/kneaddata_out` for reads, `DIR/mpa41_vOct22_202403/profile/{S}.mpa41_vOct22_202403.profiled.tsv` for profiles, and `DIR/humann4a_vOct24_EC` for output (rename the last with `--version`).
+
+#### Multi-worker pool on Slurm / HPC (`--worker`)
+Any number of `--worker` jobs, on any number of nodes, can share one sample list and output directory. Each claims the next unclaimed sample. With `--budget`, a worker stops claiming once less than `--min-time-left` minutes (default 480) remain.
+
+```bash
+# Clear claims left by an earlier run, once, before submitting (not while workers are running)
+./run_humann4a_vOct24.sh --reset samples.txt --out-dir "${OUT_DIR}"
+
+# 24 single-thread workers with a 24 h limit; sbatch passes the exported database paths along
+sbatch --array=1-24 --cpus-per-task=1 --time=24:00:00 \
+  run_humann4a_vOct24.sh --worker samples.txt \
+  --out-dir "${OUT_DIR}" \
+  --input-mode cleanifier --layout se --input-dir "${CLEAN_DIR}" \
+  --mpa-profile "${MPA_PROFILE}" \
+  --threads 1 --budget 1440 --min-time-left 480
+```
+
+#### Progress, reset, and summary
+These need only `--out-dir` (or `--wd`), not HUMAnN, the databases or the input files.
+
+```bash
+./run_humann4a_vOct24.sh --pending samples.txt --out-dir "${OUT_DIR}"   # samples not complete yet
+./run_humann4a_vOct24.sh --reset   samples.txt --out-dir "${OUT_DIR}"   # clear claims and statuses
+./run_humann4a_vOct24.sh --collect --out-dir "${OUT_DIR}"               # logs/summary.tsv + done/skip/fail tally
+```
+
+`--workers N` runs the `--collect` step by itself at the end.
+
 Built-in safety guards in `run_humann4a_vOct24.sh`:
-- Explicitly passes `--pathways-database "${PATHWAYS_RXN_DB},${PATHWAYS_STRUCT_DB}"` and refuses to start if either path is missing, empty, or contains `utility_DEMO`.
+- Explicitly passes `--pathways-database` (reactions from `--rxn-db`, structure from `--struct-db`; both default to the files in `--full-db`) and refuses to start if either path is missing, empty, or contains `utility_DEMO`.
 - Keeps Stage 1 dummy outputs isolated in `.stage1_tmp` so `outputs_complete` can never false-pass on incomplete runs.
 - Preserves both Stage 1 (`${ID}_0.log`, Bowtie2/DIAMOND alignment stats) and Stage 2 (`${ID}_stage2_0.log`, pathway stats) HUMAnN logs.
 - Automatically resumes at Stage 2 if `${ID}_2_genefamilies.tsv` already exists.
